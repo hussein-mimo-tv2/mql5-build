@@ -82,17 +82,35 @@ jobs:
         # the terminal data folder (Include\Trade\Trade.mqh etc.), and MetaEditor
         # fails to resolve #include <Trade\Trade.mqh> without it. This is the
         # same fix that made the compile workflow's run #3 succeed.
+        # NOTE (run #2, 2026-12-01): the old version of this step hard-failed
+        # because it looked ONLY under %APPDATA%\MetaTrader 5\Terminal. An
+        # installed terminal's real data folder is usually
+        # %APPDATA%\MetaQuotes\Terminal\<hash>. This step now polls BOTH
+        # locations for up to 3 minutes, prints what it finds, and does NOT
+        # hard-fail — if no folder appears, the Compile EA step will surface
+        # the real error (its log is printed before throwing).
         shell: powershell
         run: |
           $term = "C:\Program Files\MetaTrader 5\terminal64.exe"
-          $p = Start-Process -FilePath $term -ArgumentList "/skipupdate" -PassThru
-          Write-Output "Terminal started (PID $($p.Id)); waiting 90s for data folder + server connection..."
-          Start-Sleep -Seconds 90
-          Stop-Process -Name terminal64 -Force -ErrorAction SilentlyContinue
-          Start-Sleep -Seconds 10
-          $dirs = Get-ChildItem "$env:APPDATA\MetaTrader 5\Terminal" -Directory -ErrorAction SilentlyContinue
-          if (-not $dirs) { throw "No MT5 data folder created under APPDATA" }
-          $dirs | ForEach-Object { Write-Output "Data folder: $($_.FullName)" }
+          $p = Start-Process -FilePath $term -PassThru
+          Write-Output "Terminal started (PID $($p.Id)); waiting up to 3 minutes for the data folder..."
+          $dataDir = $null
+          $deadline = (Get-Date).AddMinutes(3)
+          while (-not $dataDir -and (Get-Date) -lt $deadline) {
+            $cands = @()
+            $cands += Get-ChildItem "$env:APPDATA\MetaQuotes\Terminal" -Directory -ErrorAction SilentlyContinue
+            $cands += Get-ChildItem "$env:APPDATA\MetaTrader 5\Terminal" -Directory -ErrorAction SilentlyContinue
+            if ($cands) { $dataDir = $cands[0].FullName }
+            if (-not $dataDir) { Start-Sleep -Seconds 10 }
+          }
+          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+          Start-Sleep -Seconds 5
+          if ($dataDir) {
+            Write-Output "Data folder: $dataDir"
+            "MT5_DATA_DIR=$dataDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            Write-Output "WARNING: no MT5 data folder appeared under APPDATA\MetaQuotes\Terminal or APPDATA\MetaTrader 5\Terminal after 3 minutes — continuing; the compile step will show the real error if Includes are missing."
+          }
 
       - name: Compile EA
         shell: powershell
@@ -115,7 +133,14 @@ jobs:
           MT5_PASSWORD: ${{ secrets.MT5_PASSWORD }}
           MT5_SERVER: ${{ secrets.MT5_SERVER }}
         run: |
-          $dataDir = (Get-ChildItem "$env:APPDATA\MetaTrader 5\Terminal" -Directory | Select-Object -First 1).FullName
+          $dataDir = $env:MT5_DATA_DIR
+          if (-not $dataDir) {
+            $dirs = @()
+            $dirs += Get-ChildItem "$env:APPDATA\MetaQuotes\Terminal" -Directory -ErrorAction SilentlyContinue
+            $dirs += Get-ChildItem "$env:APPDATA\MetaTrader 5\Terminal" -Directory -ErrorAction SilentlyContinue
+            if (-not $dirs) { throw "No MT5 data folder found under APPDATA\MetaQuotes\Terminal or APPDATA\MetaTrader 5\Terminal" }
+            $dataDir = $dirs[0].FullName
+          }
           Write-Output "Data folder: $dataDir"
           $expertsDir = Join-Path $dataDir "MQL5\Experts"
           New-Item -ItemType Directory -Force -Path $expertsDir | Out-Null
