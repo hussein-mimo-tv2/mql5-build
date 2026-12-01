@@ -89,6 +89,12 @@ jobs:
         # locations for up to 3 minutes, prints what it finds, and does NOT
         # hard-fail - if no folder appears, the Compile EA step will surface
         # the real error (its log is printed before throwing).
+        # NOTE (run #8, 2026-12-01): run #7 proved the data folder appears
+        # BEFORE the terminal finishes populating MQL5\Include inside it -
+        # the step killed the terminal the moment the folder appeared, so
+        # the standard library never landed and error 106 persisted. Now,
+        # after the folder appears, the terminal is left running 3 more
+        # minutes to populate the library before it is stopped.
         shell: powershell
         run: |
           $term = "C:\Program Files\MetaTrader 5\terminal64.exe"
@@ -102,6 +108,12 @@ jobs:
             $cands += Get-ChildItem "$env:APPDATA\MetaTrader 5\Terminal" -Directory -ErrorAction SilentlyContinue
             if ($cands) { $dataDir = $cands[0].FullName }
             if (-not $dataDir) { Start-Sleep -Seconds 10 }
+          }
+          if ($dataDir -and -not $p.HasExited) {
+            Write-Output "Data folder found: $dataDir - leaving the terminal running 3 more minutes so it can populate the standard library..."
+            Start-Sleep -Seconds 180
+            $inc = Join-Path $dataDir "MQL5\Include\Trade\Trade.mqh"
+            if (Test-Path $inc) { Write-Output "Standard library populated by the terminal: Trade\Trade.mqh present" } else { Write-Output "WARNING: Trade\Trade.mqh still NOT in the data folder after the extra wait - the Populate step will search for a copy" }
           }
           if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
           Start-Sleep -Seconds 5
@@ -119,6 +131,14 @@ jobs:
         # (the silent install never populated the standard library there).
         # Copy the standard MQL5\Include tree from the MT5 install folder
         # into the data folder before compiling.
+        # UPDATE (run #8, 2026-12-01): run #7 showed the install folder has
+        # NO MQL5\Include at all ("install Include folder not found"), so
+        # the single-path copy did nothing and error 106 persisted. The
+        # step now: (a) trusts the longer first launch, which leaves the
+        # terminal running 3 extra minutes to populate the library itself;
+        # (b) if the data folder still lacks it, searches the whole MT5
+        # install tree and the APPDATA terminal folders for Trade.mqh and
+        # copies the Include tree from wherever it is found.
         shell: powershell
         run: |
           $dataDir = $env:MT5_DATA_DIR
@@ -129,14 +149,31 @@ jobs:
             if ($dirs) { $dataDir = $dirs[0].FullName }
           }
           if (-not $dataDir) { Write-Output "WARNING: no MT5 data folder found - skipping Include copy; compile will show the real error"; exit 0 }
-          $installInclude = "C:\Program Files\MetaTrader 5\MQL5\Include"
           $targetInclude = Join-Path $dataDir "MQL5\Include"
-          if (-not (Test-Path $installInclude)) { Write-Output "WARNING: install Include folder not found - skipping copy"; exit 0 }
+          $tradeTarget = Join-Path $targetInclude "Trade\Trade.mqh"
+          if (Test-Path $tradeTarget) { Write-Output "Include library already present in data folder (populated by first launch) - nothing to copy"; exit 0 }
+          $srcInclude = $null
+          $installInclude = "C:\Program Files\MetaTrader 5\MQL5\Include"
+          if (Test-Path (Join-Path $installInclude "Trade\Trade.mqh")) { $srcInclude = $installInclude }
+          if (-not $srcInclude) {
+            $hit = Get-ChildItem "C:\Program Files\MetaTrader 5" -Filter Trade.mqh -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($hit) { $srcInclude = $hit.Directory.Parent.FullName }
+          }
+          if (-not $srcInclude) {
+            $hit = Get-ChildItem "$env:APPDATA\MetaQuotes" -Filter Trade.mqh -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($hit) { $srcInclude = $hit.Directory.Parent.FullName }
+          }
+          if (-not $srcInclude) {
+            Write-Output "WARNING: no standard Include library found anywhere (install folder + searches) - compile may fail with error 106"
+            Write-Output "Install folder listing:"
+            Get-ChildItem "C:\Program Files\MetaTrader 5" -ErrorAction SilentlyContinue | ForEach-Object { Write-Output $_.Name }
+            exit 0
+          }
+          Write-Output "Include source: $srcInclude"
           New-Item -ItemType Directory -Force -Path $targetInclude | Out-Null
-          Copy-Item "$installInclude\*" $targetInclude -Recurse -Force
-          $trade = Join-Path $targetInclude "Trade\Trade.mqh"
+          Copy-Item "$srcInclude\*" $targetInclude -Recurse -Force
           $count = (Get-ChildItem $targetInclude -Recurse -File -ErrorAction SilentlyContinue).Count
-          if (Test-Path $trade) { Write-Output "Include library populated: Trade\Trade.mqh present ($count files copied)" } else { Write-Output "WARNING: Trade\Trade.mqh STILL missing after copy - compile may fail with error 106" }
+          if (Test-Path $tradeTarget) { Write-Output "Include library populated: Trade\Trade.mqh present ($count files copied)" } else { Write-Output "WARNING: Trade\Trade.mqh STILL missing after copy - compile may fail with error 106" }
 
       - name: Compile EA
         # FIX (run #4, 2026-12-01): metaeditor64.exe is a GUI app - calling it
