@@ -8,10 +8,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
       - name: Download MT5 installer
         run: Invoke-WebRequest -Uri "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe" -OutFile "$env:TEMP\mt5setup.exe"
-
       - name: Install MT5 silently
         shell: powershell
         run: |
@@ -23,7 +21,6 @@ jobs:
             Start-Sleep -Seconds 15
           }
           Write-Output "MetaEditor found"
-
       - name: Compile test EA
         shell: powershell
         run: |
@@ -33,12 +30,22 @@ jobs:
           Get-Content "$env:GITHUB_WORKSPACE\compile.log" -ErrorAction SilentlyContinue
           Write-Output "--- files ---"
           Get-ChildItem "$env:GITHUB_WORKSPACE\mql5"
-
+      - name: Compile MACD-6E EA
+        shell: powershell
+        run: |
+          $me = "C:\Program Files\MetaTrader 5\metaeditor64.exe"
+          & $me /compile:"$env:GITHUB_WORKSPACE\mql5\macd-6e-backtest.mq5" /log:"$env:GITHUB_WORKSPACE\compile-6e.log"
+          Write-Output "--- compile-6e.log ---"
+          Get-Content "$env:GITHUB_WORKSPACE\compile-6e.log" -ErrorAction SilentlyContinue
+          Write-Output "--- files ---"
+          Get-ChildItem "$env:GITHUB_WORKSPACE\mql5"
       - name: Upload results
         uses: actions/upload-artifact@v4
         with:
           name: compile-results
           path: |
             compile.log
+            compile-6e.log
             mql5/test.ex5
+            mql5/macd-6e-backtest.ex5
           if-no-files-found: warn
