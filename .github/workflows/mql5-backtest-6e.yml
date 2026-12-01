@@ -1,0 +1,306 @@
+name: MQL5 6E backtest (Strategy Tester)
+
+# Runs a REAL Strategy Tester backtest of macd-6e-backtest.ex5 on /6E (CME Euro FX),
+# M30, 5 years (default 2021.12.01 - 2026.12.01). The compiled EA is deployed into
+# the terminal's data folder, the test is driven headless via terminal64.exe
+# /config:tester.ini, and the MT5 .htm report is parsed for real numbers.
+# See BACKTEST-6E-STATUS.md (in ~/workspace/mt5) for the data-server situation.
+#
+# HOW TO RUN (once this file is in .github/workflows/ of hussein-mimo-tv2/mql5-build):
+#   GitHub repo -> Actions -> "MQL5 6E backtest (Strategy Tester)" -> Run workflow.
+#   Inputs: symbol, dates, model (1 = 1-min OHLC, 4 = real ticks), deposit.
+#   Results land in the run's artifacts (backtest-6e-results): the MT5 .htm report,
+#   tester logs, and metrics.md; the key numbers are also in the job summary.
+#
+# DATA WARNING (read before trusting a run):
+#   A fresh MT5 install connects to MetaQuotes-Demo, which does NOT carry CME
+#   /6E futures (its documented symbols are FX majors, gold, MOEX). If the run
+#   fails with "no history data" / "unknown symbol", that is the cause, and the
+#   workflow says so explicitly instead of failing silently.
+#   Fix: open a demo account with a futures broker whose MT5 server carries 6E
+#   (e.g. AMP Futures via CQG) and add repo secrets MT5_LOGIN, MT5_PASSWORD,
+#   MT5_SERVER. The workflow then logs into that server instead.
+#   Second warning: CME 6E exists only as quarterly contracts (6EH26, 6EM26,
+#   6EU26, 6EZ26, ...). The continuous "@6E" symbol on AMP is chart-only and
+#   cannot be traded or tested. A single 5-year run is only possible if the
+#   broker provides a testable continuous symbol; otherwise run one test per
+#   contract quarter (symbol input) and stitch the results.
+#
+# NOTE: GitHub-hosted runners are ephemeral. A demo password from secrets lives
+# only in the ini file on the runner and is never printed to logs (the ini is
+# echoed back with the password redacted).
+
+on:
+  workflow_dispatch:
+    inputs:
+      symbol:
+        description: "Tester symbol (broker's name for the contract, e.g. 6E, EU6, 6EZ26)"
+        required: true
+        default: "6E"
+      from_date:
+        description: "From date (YYYY.MM.DD)"
+        required: true
+        default: "2021.12.01"
+      to_date:
+        description: "To date (YYYY.MM.DD)"
+        required: true
+        default: "2026.12.01"
+      model:
+        description: "Modelling: 1 = 1-min OHLC (fast, right for bar logic), 4 = real ticks, 0 = every tick"
+        required: true
+        default: "1"
+      deposit:
+        description: "Initial deposit (USD)"
+        required: true
+        default: "10000"
+
+jobs:
+  backtest:
+    runs-on: windows-latest
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download MT5 installer
+        run: Invoke-WebRequest -Uri "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe" -OutFile "$env:TEMP\mt5setup.exe"
+
+      - name: Install MT5 silently
+        shell: powershell
+        run: |
+          Start-Process -FilePath "$env:TEMP\mt5setup.exe" -ArgumentList "/auto" -Wait
+          $me = "C:\Program Files\MetaTrader 5\metaeditor64.exe"
+          $deadline = (Get-Date).AddMinutes(6)
+          while (-not (Test-Path $me)) {
+            if ((Get-Date) -gt $deadline) { throw "MetaEditor not found after install" }
+            Start-Sleep -Seconds 15
+          }
+          Write-Output "MetaEditor found"
+
+      - name: Compile EA
+        shell: powershell
+        run: |
+          $me = "C:\Program Files\MetaTrader 5\metaeditor64.exe"
+          $src = "$env:GITHUB_WORKSPACE\mql5\macd-6e-backtest.mq5"
+          if (-not (Test-Path $src)) { throw "EA source not found: $src" }
+          $log = "$env:GITHUB_WORKSPACE\compile-macd-6e-backtest.log"
+          & $me /compile:"$src" /log:"$log"
+          if ($LASTEXITCODE -ne 0) { throw "Compile failed (exit $LASTEXITCODE)" }
+          Get-Content $log -ErrorAction SilentlyContinue
+          Get-ChildItem "$env:GITHUB_WORKSPACE\mql5"
+
+      - name: First terminal launch (create data folder, connect)
+        shell: powershell
+        run: |
+          $term = "C:\Program Files\MetaTrader 5\terminal64.exe"
+          $p = Start-Process -FilePath $term -ArgumentList "/skipupdate" -PassThru
+          Write-Output "Terminal started (PID $($p.Id)); waiting 90s for data folder + server connection..."
+          Start-Sleep -Seconds 90
+          Stop-Process -Name terminal64 -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 10
+          $dirs = Get-ChildItem "$env:APPDATA\MetaTrader 5\Terminal" -Directory -ErrorAction SilentlyContinue
+          if (-not $dirs) { throw "No MT5 data folder created under APPDATA" }
+          $dirs | ForEach-Object { Write-Output "Data folder: $($_.FullName)" }
+
+      - name: Deploy EA and write tester.ini
+        shell: powershell
+        env:
+          MT5_LOGIN: ${{ secrets.MT5_LOGIN }}
+          MT5_PASSWORD: ${{ secrets.MT5_PASSWORD }}
+          MT5_SERVER: ${{ secrets.MT5_SERVER }}
+        run: |
+          $dataDir = (Get-ChildItem "$env:APPDATA\MetaTrader 5\Terminal" -Directory | Select-Object -First 1).FullName
+          Write-Output "Data folder: $dataDir"
+          $expertsDir = Join-Path $dataDir "MQL5\Experts"
+          New-Item -ItemType Directory -Force -Path $expertsDir | Out-Null
+          Copy-Item "$env:GITHUB_WORKSPACE\mql5\macd-6e-backtest.ex5" $expertsDir -Force
+          Write-Output "Deployed macd-6e-backtest.ex5 to $expertsDir"
+          $testerDir = Join-Path $dataDir "Tester"
+          New-Item -ItemType Directory -Force -Path $testerDir | Out-Null
+          $iniPath = Join-Path $testerDir "macd-6e-backtest.ini"
+          $symbol = "${{ inputs.symbol }}"
+          $from = "${{ inputs.from_date }}"
+          $to = "${{ inputs.to_date }}"
+          $model = "${{ inputs.model }}"
+          $deposit = "${{ inputs.deposit }}"
+          $lines = @()
+          $lines += "[Tester]"
+          $lines += "Expert=macd-6e-backtest"
+          $lines += "Symbol=$symbol"
+          $lines += "Period=M30"
+          $lines += "Model=$model"
+          $lines += "Optimization=0"
+          $lines += "FromDate=$from"
+          $lines += "ToDate=$to"
+          $lines += "ForwardMode=0"
+          $lines += "Deposit=$deposit"
+          $lines += "Currency=USD"
+          $lines += "Leverage=100"
+          $lines += "ExecutionMode=0"
+          $lines += "Visual=0"
+          $lines += "Report=macd-6e-backtest-report"
+          $lines += "ShutdownTerminal=1"
+          $lines += ""
+          $lines += "[TesterInputs]"
+          $lines += "InpFastEMA=12||0||0||0||N"
+          $lines += "InpSlowEMA=26||0||0||0||N"
+          $lines += "InpSignalSMA=9||0||0||0||N"
+          $lines += "InpEstOffsetHours=-5||0||0||0||N"
+          $lines += "InpEntryHour=19||0||0||0||N"
+          $lines += "InpEntryMin=30||0||0||0||N"
+          $lines += "InpExitHour=7||0||0||0||N"
+          $lines += "InpExitMin=30||0||0||0||N"
+          $lines += "InpStopLossUSD=300||0||0||0||N"
+          $lines += "InpTakeProfitUSD=500||0||0||0||N"
+          $lines += "InpLots=1||0||0||0||N"
+          $lines += "InpMagic=252959||0||0||0||N"
+          if (-not [string]::IsNullOrWhiteSpace($env:MT5_LOGIN)) {
+            $lines += ""
+            $lines += "[Common]"
+            $lines += "Login=$($env:MT5_LOGIN)"
+            $lines += "Password=$($env:MT5_PASSWORD)"
+            $lines += "Server=$($env:MT5_SERVER)"
+            Write-Output "Using broker server from secrets: $($env:MT5_SERVER)"
+          } else {
+            Write-Output "No MT5_* secrets set: terminal will use its default (MetaQuotes-Demo) connection."
+          }
+          [System.IO.File]::WriteAllLines($iniPath, $lines, [System.Text.Encoding]::ASCII)
+          Write-Output "Wrote tester.ini to $iniPath"
+          Get-Content $iniPath | ForEach-Object { if ($_ -match '^Password=') { 'Password=********' } else { $_ } }
+          "MT5_DATA_DIR=$dataDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TESTER_INI=$iniPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Run Strategy Tester
+        shell: powershell
+        run: |
+          $term = "C:\Program Files\MetaTrader 5\terminal64.exe"
+          $runStart = Get-Date
+          "RUN_START=$($runStart.ToString('yyyy-MM-dd HH:mm:ss'))" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          $p = Start-Process -FilePath $term -ArgumentList "/config:`"$env:TESTER_INI`"" -PassThru
+          Write-Output "Tester started (PID $($p.Id)); waiting up to 100 minutes for ShutdownTerminal..."
+          $deadline = (Get-Date).AddMinutes(100)
+          while (-not $p.HasExited) {
+            if ((Get-Date) -gt $deadline) {
+              Write-Output "TIMEOUT after 100 minutes - stopping terminal and agents"
+              Stop-Process -Name terminal64 -Force -ErrorAction SilentlyContinue
+              Stop-Process -Name metatester64 -Force -ErrorAction SilentlyContinue
+              throw "Strategy Tester run timed out after 100 minutes"
+            }
+            Start-Sleep -Seconds 30
+          }
+          Write-Output "Terminal exited with code $($p.ExitCode) after $([math]::Round(((Get-Date) - $runStart).TotalMinutes, 1)) minutes"
+          Start-Sleep -Seconds 15
+
+      - name: Collect and parse report
+        shell: powershell
+        run: |
+          $dataDir = $env:MT5_DATA_DIR
+          $outDir = "$env:GITHUB_WORKSPACE\backtest-6e"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          # Copy the tester.ini back with the password redacted, for reproducibility
+          $iniSrc = Join-Path $dataDir "Tester\macd-6e-backtest.ini"
+          if (Test-Path $iniSrc) {
+            Get-Content $iniSrc | ForEach-Object { if ($_ -match '^Password=') { 'Password=********' } else { $_ } } |
+              Out-File (Join-Path $outDir "tester.ini.redacted") -Encoding ascii
+          }
+
+          # Tester + terminal logs (newest few) for diagnosis
+          $logFiles = @()
+          $logFiles += Get-ChildItem "$dataDir\Tester" -Recurse -Filter *.log -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 5
+          $logFiles += Get-ChildItem "$dataDir\Logs" -Filter *.log -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2
+          $logFiles += Get-ChildItem "$dataDir\MQL5\Logs" -Filter *.log -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2
+          $logText = ""
+          foreach ($f in $logFiles) {
+            Copy-Item $f.FullName (Join-Path $outDir ("log-" + $f.Name)) -Force -ErrorAction SilentlyContinue
+            $logText += (Get-Content $f.FullName -Raw -ErrorAction SilentlyContinue) + "`n"
+          }
+
+          # Diagnose the known data blockers from the logs before touching the report
+          $blockers = @()
+          if ($logText -match 'no history data') { $blockers += "tester log says 'no history data' for the symbol" }
+          if ($logText -match 'history check timeout') { $blockers += "tester log says 'history check timeout' (server has no history for the symbol/range)" }
+          if ($logText -match 'unknown symbol|symbol not found|cannot find symbol') { $blockers += "symbol is unknown on this server" }
+          if ($logText -match 'trade is disabled|trade disabled') { $blockers += "symbol is not tradeable on this server (e.g. a continuous @ symbol)" }
+          if ($logText -match 'no connection|invalid account') { $blockers += "terminal could not connect / invalid account" }
+
+          # Report: newest .htm under the data folder
+          $report = Get-ChildItem $dataDir -Recurse -Filter *.htm -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $report) {
+            $summary = "## 6E backtest — NO REPORT`n`nNo Strategy Tester report (.htm) was produced.`n"
+            if ($blockers) { $summary += "`nDiagnosed cause: " + ($blockers -join '; ') + "`n" }
+            $summary += "`nSymbol: ${{ inputs.symbol }} | Range: ${{ inputs.from_date }} to ${{ inputs.to_date }} | Server: default (MetaQuotes-Demo unless MT5_* secrets set).`n"
+            $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+            throw "No Strategy Tester report produced. Blockers: $($blockers -join '; ')"
+          }
+          Copy-Item $report.FullName (Join-Path $outDir "macd-6e-backtest-report.htm") -Force
+          $html = Get-Content $report.FullName -Raw
+          Write-Output "Report found: $($report.FullName)"
+
+          function Get-Metric($html, $labels) {
+            foreach ($label in $labels) {
+              $pat = [regex]::Escape($label) + '\s*</td>\s*<td[^>]*>(.*?)</td>'
+              $m = [regex]::Match($html, $pat, [System.Text.RegularExpressions.RegexOptions]::Singleline -bor [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+              if ($m.Success) {
+                $v = $m.Groups[1].Value -replace '<[^>]+>', '' -replace '&nbsp;', ' '
+                $v = $v.Trim()
+                if ($v -ne '') { return $v }
+              }
+            }
+            return $null
+          }
+
+          $netProfit  = Get-Metric $html @('Total Net Profit')
+          $profitFactor = Get-Metric $html @('Profit Factor')
+          $maxDD      = Get-Metric $html @('Maximal Drawdown', 'Maximum Drawdown')
+          $totalTrades = Get-Metric $html @('Total Trades')
+          $profitTrades = Get-Metric $html @('Profit Trades')
+          $lossTrades = Get-Metric $html @('Loss Trades')
+          $barsInTest = Get-Metric $html @('Bars in test')
+          $ticksModelled = Get-Metric $html @('Ticks modelled')
+          $periodRow  = Get-Metric $html @('Period')
+          $rangeMatch = [regex]::Match($html, '\d{4}\.\d{2}\.\d{2}\s*-\s*\d{4}\.\d{2}\.\d{2}')
+          $testedRange = if ($rangeMatch.Success) { $rangeMatch.Value } else { "${{ inputs.from_date }} to ${{ inputs.to_date }} (requested)" }
+
+          $winRate = $null
+          if ($profitTrades -match '\(([\d\.]+)%') { $winRate = $Matches[1] + '%' }
+
+          $lines = @()
+          $lines += "## 6E backtest — Strategy Tester report"
+          $lines += ""
+          $lines += "Symbol: **${{ inputs.symbol }}** | Period: M30 | Model: ${{ inputs.model }} | Requested range: ${{ inputs.from_date }} to ${{ inputs.to_date }} | Deposit: $${{ inputs.deposit }}"
+          $lines += ""
+          $lines += "| Metric | Value |"
+          $lines += "|---|---|"
+          $lines += "| Date range actually tested | $testedRange |"
+          $lines += "| Period row | $periodRow |"
+          $lines += "| Total Net Profit | $netProfit |"
+          $lines += "| Profit Factor | $profitFactor |"
+          $lines += "| Maximal Drawdown | $maxDD |"
+          $lines += "| Total Trades | $totalTrades |"
+          $lines += "| Profit Trades | $profitTrades |"
+          $lines += "| Loss Trades | $lossTrades |"
+          $lines += "| Win rate | $winRate |"
+          $lines += "| Bars in test | $barsInTest |"
+          $lines += "| Ticks modelled | $ticksModelled |"
+          $lines += ""
+          if ($blockers) { $lines += "Log warnings: " + ($blockers -join '; ') + "`n" }
+          $lines += "Full report: artifact backtest-6e-results / macd-6e-backtest-report.htm"
+          $lines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          $lines -join "`n" | Out-File (Join-Path $outDir "metrics.md") -Encoding utf8
+          $lines -join "`n" | Write-Output
+
+          if ($blockers) { throw "Test produced a report but logs show data problems: $($blockers -join '; ')" }
+          if (-not $totalTrades -or $totalTrades -match '^\s*0\s*$') { throw "Test completed but took 0 trades — check the report and logs" }
+          if (-not $netProfit) { throw "Report parsed but Total Net Profit not found — inspect the .htm artifact" }
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backtest-6e-results
+          path: |
+            backtest-6e/
+            compile-macd-6e-backtest.log
+          if-no-files-found: warn
