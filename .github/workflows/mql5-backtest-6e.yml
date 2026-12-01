@@ -87,7 +87,7 @@ jobs:
         # installed terminal's real data folder is usually
         # %APPDATA%\MetaQuotes\Terminal\<hash>. This step now polls BOTH
         # locations for up to 3 minutes, prints what it finds, and does NOT
-        # hard-fail — if no folder appears, the Compile EA step will surface
+        # hard-fail - if no folder appears, the Compile EA step will surface
         # the real error (its log is printed before throwing).
         shell: powershell
         run: |
@@ -109,7 +109,7 @@ jobs:
             Write-Output "Data folder: $dataDir"
             "MT5_DATA_DIR=$dataDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           } else {
-            Write-Output "WARNING: no MT5 data folder appeared under APPDATA\MetaQuotes\Terminal or APPDATA\MetaTrader 5\Terminal after 3 minutes — continuing; the compile step will show the real error if Includes are missing."
+            Write-Output "WARNING: no MT5 data folder appeared under APPDATA\MetaQuotes\Terminal or APPDATA\MetaTrader 5\Terminal after 3 minutes - continuing; the compile step will show the real error if Includes are missing."
           }
 
       - name: Compile EA
@@ -259,7 +259,7 @@ jobs:
           $report = Get-ChildItem $dataDir -Recurse -Filter *.htm -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if (-not $report) {
-            $summary = "## 6E backtest — NO REPORT`n`nNo Strategy Tester report (.htm) was produced.`n"
+            $summary = "## 6E backtest - NO REPORT`n`nNo Strategy Tester report (.htm) was produced.`n"
             if ($blockers) { $summary += "`nDiagnosed cause: " + ($blockers -join '; ') + "`n" }
             $summary += "`nSymbol: ${{ inputs.symbol }} | Range: ${{ inputs.from_date }} to ${{ inputs.to_date }} | Server: default (MetaQuotes-Demo unless MT5_* secrets set).`n"
             $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
@@ -298,7 +298,7 @@ jobs:
           if ($profitTrades -match '\(([\d\.]+)%') { $winRate = $Matches[1] + '%' }
 
           $lines = @()
-          $lines += "## 6E backtest — Strategy Tester report"
+          $lines += "## 6E backtest - Strategy Tester report"
           $lines += ""
           $lines += "Symbol: **${{ inputs.symbol }}** | Period: M30 | Model: ${{ inputs.model }} | Requested range: ${{ inputs.from_date }} to ${{ inputs.to_date }} | Deposit: $${{ inputs.deposit }}"
           $lines += ""
@@ -323,8 +323,8 @@ jobs:
           $lines -join "`n" | Write-Output
 
           if ($blockers) { throw "Test produced a report but logs show data problems: $($blockers -join '; ')" }
-          if (-not $totalTrades -or $totalTrades -match '^\s*0\s*$') { throw "Test completed but took 0 trades — check the report and logs" }
-          if (-not $netProfit) { throw "Report parsed but Total Net Profit not found — inspect the .htm artifact" }
+          if (-not $totalTrades -or $totalTrades -match '^\s*0\s*$') { throw "Test completed but took 0 trades - check the report and logs" }
+          if (-not $netProfit) { throw "Report parsed but Total Net Profit not found - inspect the .htm artifact" }
 
       - name: Upload results
         if: always()
