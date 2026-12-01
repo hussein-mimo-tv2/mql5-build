@@ -21,14 +21,29 @@ jobs:
             Start-Sleep -Seconds 15
           }
           Write-Output "MetaEditor found"
+      - name: Initialize terminal data folder
+        shell: powershell
+        run: |
+          $term = "C:\Program Files\MetaTrader 5\terminal64.exe"
+          if (-not (Test-Path $term)) {
+            $term = Get-ChildItem -Path "C:\Program Files\MetaTrader 5" -Filter terminal64.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $term) { throw "terminal64.exe not found under MT5 install directory" }
+          Write-Output "Starting terminal: $term"
+          $p = Start-Process -FilePath $term -PassThru
+          Start-Sleep -Seconds 30
+          if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
+          Write-Output "Terminal data folder initialized"
       - name: Compile test EA
         shell: powershell
         run: |
           $me = "C:\Program Files\MetaTrader 5\metaeditor64.exe"
           & $me /compile:"$env:GITHUB_WORKSPACE\mql5\test.mq5" /log:"$env:GITHUB_WORKSPACE\compile.log"
           Write-Output "--- compile.log ---"
-          Get-Content "$env:GITHUB_WORKSPACE\compile.log" -ErrorAction SilentlyContinue
-          Write-Output "--- files ---"
+          $log = Get-Content "$env:GITHUB_WORKSPACE\compile.log" -Encoding Unicode -ErrorAction SilentlyContinue
+          $log
+          if ($log -match '\berror\b') { Write-Output "Errors found in compile.log"; exit 1 }
+          Write-Output "--- end files ---"
           Get-ChildItem "$env:GITHUB_WORKSPACE\mql5"
       - name: Compile MACD-6E EA
         shell: powershell
@@ -36,16 +51,16 @@ jobs:
           $me = "C:\Program Files\MetaTrader 5\metaeditor64.exe"
           & $me /compile:"$env:GITHUB_WORKSPACE\mql5\macd-6e-backtest.mq5" /log:"$env:GITHUB_WORKSPACE\compile-6e.log"
           Write-Output "--- compile-6e.log ---"
-          Get-Content "$env:GITHUB_WORKSPACE\compile-6e.log" -ErrorAction SilentlyContinue
-          Write-Output "--- files ---"
+          $log = Get-Content "$env:GITHUB_WORKSPACE\compile-6e.log" -Encoding Unicode -ErrorAction SilentlyContinue
+          $log
+          if ($log -match '\berror\b') { Write-Output "Errors found in compile-6e.log"; exit 1 }
+          Write-Output "--- end files ---"
           Get-ChildItem "$env:GITHUB_WORKSPACE\mql5"
-      - name: Upload results
+      - name: Upload compile logs
         uses: actions/upload-artifact@v4
         with:
           name: compile-results
           path: |
             compile.log
             compile-6e.log
-            mql5/test.ex5
-            mql5/macd-6e-backtest.ex5
-          if-no-files-found: warn
+            mql5/*.ex5
