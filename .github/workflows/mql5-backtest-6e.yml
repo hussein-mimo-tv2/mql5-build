@@ -113,18 +113,35 @@ jobs:
           }
 
       - name: Compile EA
+        # FIX (run #4, 2026-12-01): metaeditor64.exe is a GUI app - calling it
+        # with "&" in PowerShell does NOT wait for it, so $LASTEXITCODE stayed
+        # empty and the step threw "Compile failed (exit )" with no compiler
+        # error at all. Start-Process -Wait blocks until MetaEditor exits;
+        # the .ex5 is then verified on disk and the log is grepped for errors.
+        # The exit code itself is only a warning: the decisive checks are the
+        # .ex5 file on disk and the log (MetaEditor logs are UTF-16LE).
         shell: powershell
         run: |
           $me = "C:\Program Files\MetaTrader 5\metaeditor64.exe"
           $src = "$env:GITHUB_WORKSPACE\mql5\macd-6e-backtest.mq5"
           if (-not (Test-Path $src)) { throw "EA source not found: $src" }
           $log = "$env:GITHUB_WORKSPACE\compile-macd-6e-backtest.log"
-          & $me /compile:"$src" /log:"$log"
-          $code = $LASTEXITCODE
-          Write-Output "MetaEditor exit code: $code"
-          Get-Content $log -ErrorAction SilentlyContinue
+          $ex5 = [System.IO.Path]::ChangeExtension($src, ".ex5")
+          if (Test-Path $ex5) { Remove-Item $ex5 -Force }
+          if (Test-Path $log) { Remove-Item $log -Force }
+          $proc = Start-Process -FilePath $me -ArgumentList "/compile:`"$src`"", "/log:`"$log`"" -Wait -PassThru
+          Write-Output "MetaEditor exit code: $($proc.ExitCode)"
+          if ($proc.ExitCode -ne 0) { Write-Output "WARNING: MetaEditor exit code $($proc.ExitCode) - verifying .ex5 and log instead of failing on the code alone" }
+          $deadline = (Get-Date).AddSeconds(60)
+          while (-not (Test-Path $ex5) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 5 }
+          if (Test-Path $log) { Get-Content $log -ErrorAction SilentlyContinue } else { Write-Output "WARNING: compile log not written" }
+          $ex5Info = Get-ChildItem $ex5 -ErrorAction SilentlyContinue
+          if ($ex5Info) { Write-Output "Compiled: $($ex5Info.Name) ($($ex5Info.Length) bytes)" } else { Write-Output "No .ex5 produced" }
           Get-ChildItem "$env:GITHUB_WORKSPACE\mql5"
-          if ($code -ne 0) { throw "Compile failed (exit $code)" }
+          $logText = ""
+          if (Test-Path $log) { $logText = Get-Content $log -Raw -ErrorAction SilentlyContinue }
+          if (-not $ex5Info) { throw "Compile produced no .ex5 file" }
+          if ($logText -match ':\s*error') { throw "Compile log reports errors" }
 
       - name: Deploy EA and write tester.ini
         shell: powershell
