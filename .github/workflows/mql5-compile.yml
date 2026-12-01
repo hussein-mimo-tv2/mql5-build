@@ -1,0 +1,44 @@
+name: MQL5 compile test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  compile:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download MT5 installer
+        run: Invoke-WebRequest -Uri "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe" -OutFile "$env:TEMP\mt5setup.exe"
+
+      - name: Install MT5 silently
+        shell: powershell
+        run: |
+          Start-Process -FilePath "$env:TEMP\mt5setup.exe" -ArgumentList "/auto" -Wait
+          $me = "C:\Program Files\MetaTrader 5\metaeditor64.exe"
+          $deadline = (Get-Date).AddMinutes(6)
+          while (-not (Test-Path $me)) {
+            if ((Get-Date) -gt $deadline) { throw "MetaEditor not found after install" }
+            Start-Sleep -Seconds 15
+          }
+          Write-Output "MetaEditor found"
+
+      - name: Compile test EA
+        shell: powershell
+        run: |
+          $me = "C:\Program Files\MetaTrader 5\metaeditor64.exe"
+          & $me /compile:"$env:GITHUB_WORKSPACE\mql5\test.mq5" /log:"$env:GITHUB_WORKSPACE\compile.log"
+          Write-Output "--- compile.log ---"
+          Get-Content "$env:GITHUB_WORKSPACE\compile.log" -ErrorAction SilentlyContinue
+          Write-Output "--- files ---"
+          Get-ChildItem "$env:GITHUB_WORKSPACE\mql5"
+
+      - name: Upload results
+        uses: actions/upload-artifact@v4
+        with:
+          name: compile-results
+          path: |
+            compile.log
+            mql5/test.ex5
+          if-no-files-found: warn
