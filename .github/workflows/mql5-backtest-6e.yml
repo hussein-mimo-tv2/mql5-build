@@ -58,10 +58,6 @@ jobs:
   backtest:
     runs-on: windows-latest
     timeout-minutes: 120
-    # Needed by the "Report failure to an issue" step: new repos default the
-    # GITHUB_TOKEN to read-only, so gh issue create would fail with 403.
-    permissions:
-      issues: write
 
     steps:
       - uses: actions/checkout@v4
@@ -116,39 +112,57 @@ jobs:
             Write-Output "WARNING: no MT5 data folder appeared under APPDATA\MetaQuotes\Terminal or APPDATA\MetaTrader 5\Terminal after 3 minutes - continuing; the compile step will show the real error if Includes are missing."
           }
 
+      - name: Populate standard Include library
+        # FIX (run #7, 2026-12-01): run #6 proved MetaEditor works (test.mq5
+        # compiled clean) but macd-6e-backtest.mq5 failed with error 106:
+        # Include\Trade\Trade.mqh is missing from the terminal data folder
+        # (the silent install never populated the standard library there).
+        # Copy the standard MQL5\Include tree from the MT5 install folder
+        # into the data folder before compiling.
+        shell: powershell
+        run: |
+          $dataDir = $env:MT5_DATA_DIR
+          if (-not $dataDir) {
+            $dirs = @()
+            $dirs += Get-ChildItem "$env:APPDATA\MetaQuotes\Terminal" -Directory -ErrorAction SilentlyContinue
+            $dirs += Get-ChildItem "$env:APPDATA\MetaTrader 5\Terminal" -Directory -ErrorAction SilentlyContinue
+            if ($dirs) { $dataDir = $dirs[0].FullName }
+          }
+          if (-not $dataDir) { Write-Output "WARNING: no MT5 data folder found - skipping Include copy; compile will show the real error"; exit 0 }
+          $installInclude = "C:\Program Files\MetaTrader 5\MQL5\Include"
+          $targetInclude = Join-Path $dataDir "MQL5\Include"
+          if (-not (Test-Path $installInclude)) { Write-Output "WARNING: install Include folder not found - skipping copy"; exit 0 }
+          New-Item -ItemType Directory -Force -Path $targetInclude | Out-Null
+          Copy-Item "$installInclude\*" $targetInclude -Recurse -Force
+          $trade = Join-Path $targetInclude "Trade\Trade.mqh"
+          $count = (Get-ChildItem $targetInclude -Recurse -File -ErrorAction SilentlyContinue).Count
+          if (Test-Path $trade) { Write-Output "Include library populated: Trade\Trade.mqh present ($count files copied)" } else { Write-Output "WARNING: Trade\Trade.mqh STILL missing after copy - compile may fail with error 106" }
+
       - name: Compile EA
-        # DIAGNOSTIC version (run #6, 2026-12-01): the Start-Process -Wait fix
-        # (commit 7055485) still failed in run #5 with a near-empty compile
-        # log (artifact backtest-6e-results was only 465 bytes), so this step
-        # now compiles test.mq5 as a control, waits longer, and records
-        # everything it can see. If test.mq5 compiles but macd-6e does not,
-        # the EA itself is at fault; if neither compiles, the environment is.
+        # FIX (run #4, 2026-12-01): metaeditor64.exe is a GUI app - calling it
+        # with "&" in PowerShell does NOT wait for it, so $LASTEXITCODE stayed
+        # empty and the step threw "Compile failed (exit )" with no compiler
+        # error at all. Start-Process -Wait blocks until MetaEditor exits;
+        # the .ex5 is then verified on disk and the log is grepped for errors.
+        # The exit code itself is only a warning: the decisive checks are the
+        # .ex5 file on disk and the log (MetaEditor logs are UTF-16LE).
         shell: powershell
         run: |
           $me = "C:\Program Files\MetaTrader 5\metaeditor64.exe"
           $src = "$env:GITHUB_WORKSPACE\mql5\macd-6e-backtest.mq5"
-          $testSrc = "$env:GITHUB_WORKSPACE\mql5\test.mq5"
           if (-not (Test-Path $src)) { throw "EA source not found: $src" }
           $log = "$env:GITHUB_WORKSPACE\compile-macd-6e-backtest.log"
           $ex5 = [System.IO.Path]::ChangeExtension($src, ".ex5")
           if (Test-Path $ex5) { Remove-Item $ex5 -Force }
           if (Test-Path $log) { Remove-Item $log -Force }
           $proc = Start-Process -FilePath $me -ArgumentList "/compile:`"$src`"", "/log:`"$log`"" -Wait -PassThru
-          Write-Output "MetaEditor exit code: $($proc.ExitCode) (HasExited=$($proc.HasExited))"
-          Write-Output "MetaEditor processes still running: $((Get-Process metaeditor64 -ErrorAction SilentlyContinue).Count)"
-          $deadline = (Get-Date).AddSeconds(180)
+          Write-Output "MetaEditor exit code: $($proc.ExitCode)"
+          if ($proc.ExitCode -ne 0) { Write-Output "WARNING: MetaEditor exit code $($proc.ExitCode) - verifying .ex5 and log instead of failing on the code alone" }
+          $deadline = (Get-Date).AddSeconds(60)
           while (-not (Test-Path $ex5) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 5 }
-          if (Test-Path $log) { Write-Output "Log size: $((Get-Item $log).Length) bytes"; Get-Content $log -ErrorAction SilentlyContinue } else { Write-Output "WARNING: compile log not written" }
+          if (Test-Path $log) { Get-Content $log -ErrorAction SilentlyContinue } else { Write-Output "WARNING: compile log not written" }
           $ex5Info = Get-ChildItem $ex5 -ErrorAction SilentlyContinue
-          if ($ex5Info) { Write-Output "Compiled: $($ex5Info.Name) ($($ex5Info.Length) bytes)" } else { Write-Output "No .ex5 produced after 180s wait" }
-          $testLog = "$env:GITHUB_WORKSPACE\compile-test.log"
-          $testEx5 = [System.IO.Path]::ChangeExtension($testSrc, ".ex5")
-          if (Test-Path $testEx5) { Remove-Item $testEx5 -Force }
-          $proc2 = Start-Process -FilePath $me -ArgumentList "/compile:`"$testSrc`"", "/log:`"$testLog`"" -Wait -PassThru
-          Write-Output "Control test.mq5 exit code: $($proc2.ExitCode)"
-          Start-Sleep -Seconds 20
-          $testEx5Info = Get-ChildItem $testEx5 -ErrorAction SilentlyContinue
-          if ($testEx5Info) { Write-Output "Control compiled: $($testEx5Info.Name) ($($testEx5Info.Length) bytes)" } else { Write-Output "Control also produced no .ex5" }
+          if ($ex5Info) { Write-Output "Compiled: $($ex5Info.Name) ($($ex5Info.Length) bytes)" } else { Write-Output "No .ex5 produced" }
           Get-ChildItem "$env:GITHUB_WORKSPACE\mql5"
           $logText = ""
           if (Test-Path $log) { $logText = Get-Content $log -Raw -ErrorAction SilentlyContinue }
@@ -363,43 +377,4 @@ jobs:
           path: |
             backtest-6e/
             compile-macd-6e-backtest.log
-            compile-test.log
           if-no-files-found: warn
-
-      - name: Report failure to an issue (readable without sign-in)
-        # Run #5's step log could not be read: GitHub hides logs behind
-        # sign-in and the cloud browser's saved login is blocked by policy.
-        # This step posts the compile log + file list to a repo issue, which
-        # IS readable through the public API, so the next failure can be
-        # diagnosed without any sign-in.
-        if: failure()
-        shell: powershell
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $lines = @()
-          $lines += "Backtest run diagnostics - run ${{ github.run_id }} (run #${{ github.run_number }}), commit ${{ github.sha }}"
-          $lines += ""
-          $lines += "Files in mql5/:"
-          $lines += (Get-ChildItem "$env:GITHUB_WORKSPACE\mql5" | ForEach-Object { "- $($_.Name) ($($_.Length) bytes)" }) -join "`n"
-          $log = "$env:GITHUB_WORKSPACE\compile-macd-6e-backtest.log"
-          if (Test-Path $log) {
-            $lines += ""
-            $lines += "compile-macd-6e-backtest.log ($((Get-Item $log).Length) bytes):"
-            $lines += '```'
-            $lines += (Get-Content $log -Raw -ErrorAction SilentlyContinue)
-            $lines += '```'
-          } else {
-            $lines += ""
-            $lines += "No compile log file was written."
-          }
-          $testLog = "$env:GITHUB_WORKSPACE\compile-test.log"
-          if (Test-Path $testLog) {
-            $lines += ""
-            $lines += "compile-test.log ($((Get-Item $testLog).Length) bytes):"
-            $lines += '```'
-            $lines += (Get-Content $testLog -Raw -ErrorAction SilentlyContinue)
-            $lines += '```'
-          }
-          ($lines -join "`n") | Out-File "$env:GITHUB_WORKSPACE\failure-report.md" -Encoding utf8
-          gh issue create --title "Backtest run ${{ github.run_number }} failure diagnostics" --body-file "$env:GITHUB_WORKSPACE\failure-report.md" --repo ${{ github.repository }}
