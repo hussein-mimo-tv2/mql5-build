@@ -106,7 +106,12 @@ jobs:
             $cands = @()
             $cands += Get-ChildItem "$env:APPDATA\MetaQuotes\Terminal" -Directory -ErrorAction SilentlyContinue
             $cands += Get-ChildItem "$env:APPDATA\MetaTrader 5\Terminal" -Directory -ErrorAction SilentlyContinue
-            if ($cands) { $dataDir = $cands[0].FullName }
+            # The real data folder is a 32-hex-char hash dir. "Common" is the
+            # shared folder and must NEVER be picked: run #8 took $cands[0]
+            # (= Common), so the EA and tester.ini landed in the wrong folder,
+            # the tester found no expert, and no logs were ever collected.
+            $hashDirs = $cands | Where-Object { $_.Name -match '^[0-9A-Fa-f]{32}$' }
+            if ($hashDirs) { $dataDir = $hashDirs[0].FullName }
             if (-not $dataDir) { Start-Sleep -Seconds 10 }
           }
           if ($dataDir -and -not $p.HasExited) {
@@ -146,7 +151,9 @@ jobs:
             $dirs = @()
             $dirs += Get-ChildItem "$env:APPDATA\MetaQuotes\Terminal" -Directory -ErrorAction SilentlyContinue
             $dirs += Get-ChildItem "$env:APPDATA\MetaTrader 5\Terminal" -Directory -ErrorAction SilentlyContinue
-            if ($dirs) { $dataDir = $dirs[0].FullName }
+            # Never pick "Common" (run #8 bug): only a 32-hex hash dir is a real data folder.
+            $hashDirs = $dirs | Where-Object { $_.Name -match '^[0-9A-Fa-f]{32}$' }
+            if ($hashDirs) { $dataDir = $hashDirs[0].FullName }
           }
           if (-not $dataDir) { Write-Output "WARNING: no MT5 data folder found - skipping Include copy; compile will show the real error"; exit 0 }
           $targetInclude = Join-Path $dataDir "MQL5\Include"
@@ -219,7 +226,10 @@ jobs:
             $dirs += Get-ChildItem "$env:APPDATA\MetaQuotes\Terminal" -Directory -ErrorAction SilentlyContinue
             $dirs += Get-ChildItem "$env:APPDATA\MetaTrader 5\Terminal" -Directory -ErrorAction SilentlyContinue
             if (-not $dirs) { throw "No MT5 data folder found under APPDATA\MetaQuotes\Terminal or APPDATA\MetaTrader 5\Terminal" }
-            $dataDir = $dirs[0].FullName
+            # Never pick "Common" (run #8 bug): only a 32-hex hash dir is a real data folder.
+            $hashDirs = $dirs | Where-Object { $_.Name -match '^[0-9A-Fa-f]{32}$' }
+            if (-not $hashDirs) { throw "No 32-hex terminal data folder found (only Common?) - refusing to deploy into the shared folder" }
+            $dataDir = $hashDirs[0].FullName
           }
           Write-Output "Data folder: $dataDir"
           $expertsDir = Join-Path $dataDir "MQL5\Experts"
@@ -287,6 +297,13 @@ jobs:
           $term = "C:\Program Files\MetaTrader 5\terminal64.exe"
           $runStart = Get-Date
           "RUN_START=$($runStart.ToString('yyyy-MM-dd HH:mm:ss'))" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          # Pre-flight (run #9): in run #8 the .ex5 and ini landed in the shared
+          # "Common" folder while the terminal reads its own hash data folder,
+          # so the tester found no expert and exited in 30 s with no report.
+          $ex5Check = Join-Path $env:MT5_DATA_DIR "MQL5\Experts\macd-6e-backtest.ex5"
+          if (-not (Test-Path $ex5Check)) { throw "Pre-flight: EA .ex5 NOT found at $ex5Check - Deploy put it in the wrong folder" }
+          if (-not (Test-Path $env:TESTER_INI)) { throw "Pre-flight: tester.ini NOT found at $env:TESTER_INI" }
+          Write-Output "Pre-flight OK: EA at $ex5Check; ini at $env:TESTER_INI; data folder $env:MT5_DATA_DIR"
           $p = Start-Process -FilePath $term -ArgumentList "/config:`"$env:TESTER_INI`"" -PassThru
           Write-Output "Tester started (PID $($p.Id)); waiting up to 100 minutes for ShutdownTerminal..."
           $deadline = (Get-Date).AddMinutes(100)
@@ -310,21 +327,35 @@ jobs:
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
           # Copy the tester.ini back with the password redacted, for reproducibility
-          $iniSrc = Join-Path $dataDir "Tester\macd-6e-backtest.ini"
+          $iniSrc = $env:TESTER_INI
+          if (-not $iniSrc) { $iniSrc = Join-Path $dataDir "Tester\macd-6e-backtest.ini" }
           if (Test-Path $iniSrc) {
             Get-Content $iniSrc | ForEach-Object { if ($_ -match '^Password=') { 'Password=********' } else { $_ } } |
               Out-File (Join-Path $outDir "tester.ini.redacted") -Encoding ascii
           }
 
-          # Tester + terminal logs (newest few) for diagnosis
+          # Tester + terminal logs (newest few) for diagnosis. Search the WHOLE
+          # MetaQuotes terminal tree, not just $dataDir: run #8 proved $dataDir
+          # can point at the shared "Common" folder while the real logs live in
+          # the 32-hex hash data folder, so a narrow search finds nothing and
+          # the blocker list comes back empty.
+          $terminalRoot = "$env:APPDATA\MetaQuotes\Terminal"
           $logFiles = @()
+          $logFiles += Get-ChildItem $terminalRoot -Recurse -Filter *.log -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'Tester|\\Logs\\' } | Sort-Object LastWriteTime -Descending | Select-Object -First 8
           $logFiles += Get-ChildItem "$dataDir\Tester" -Recurse -Filter *.log -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 5
-          $logFiles += Get-ChildItem "$dataDir\Logs" -Filter *.log -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2
-          $logFiles += Get-ChildItem "$dataDir\MQL5\Logs" -Filter *.log -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 2
           $logText = ""
           foreach ($f in $logFiles) {
             Copy-Item $f.FullName (Join-Path $outDir ("log-" + $f.Name)) -Force -ErrorAction SilentlyContinue
             $logText += (Get-Content $f.FullName -Raw -ErrorAction SilentlyContinue) + "`n"
+          }
+          # Print the newest log tail into the step output so the cause is
+          # visible in the job log even if the artifact is missed.
+          $newestLog = $logFiles | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if ($newestLog) {
+            Write-Output "Newest terminal/tester log: $($newestLog.FullName)"
+            Get-Content $newestLog.FullName -Tail 60 -ErrorAction SilentlyContinue | ForEach-Object { Write-Output "LOG: $_" }
+          } else {
+            Write-Output "WARNING: no terminal/tester .log file found anywhere under $terminalRoot"
           }
 
           # Diagnose the known data blockers from the logs before touching the report
@@ -334,10 +365,17 @@ jobs:
           if ($logText -match 'unknown symbol|symbol not found|cannot find symbol') { $blockers += "symbol is unknown on this server" }
           if ($logText -match 'trade is disabled|trade disabled') { $blockers += "symbol is not tradeable on this server (e.g. a continuous @ symbol)" }
           if ($logText -match 'no connection|invalid account') { $blockers += "terminal could not connect / invalid account" }
+          if ($logText -match 'expert.{0,40}not found|failed to load|cannot find.*\.ex5') { $blockers += "terminal could not find the expert .ex5 (wrong data folder?)" }
+          if ($logText -match 'login failed|authorization failed|invalid login|no account') { $blockers += "terminal has no usable trading account" }
 
-          # Report: newest .htm under the data folder
-          $report = Get-ChildItem $dataDir -Recurse -Filter *.htm -ErrorAction SilentlyContinue |
+          # Report: newest .htm under the whole terminal tree (run #8: the
+          # report, if any, lives in the hash data folder, not $dataDir).
+          $report = Get-ChildItem $terminalRoot -Recurse -Filter *.htm -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $report) {
+            $report = Get-ChildItem $dataDir -Recurse -Filter *.htm -ErrorAction SilentlyContinue |
+              Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          }
           if (-not $report) {
             $summary = "## 6E backtest - NO REPORT`n`nNo Strategy Tester report (.htm) was produced.`n"
             if ($blockers) { $summary += "`nDiagnosed cause: " + ($blockers -join '; ') + "`n" }
