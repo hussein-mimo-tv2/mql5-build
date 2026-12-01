@@ -77,19 +77,11 @@ jobs:
           }
           Write-Output "MetaEditor found"
 
-      - name: Compile EA
-        shell: powershell
-        run: |
-          $me = "C:\Program Files\MetaTrader 5\metaeditor64.exe"
-          $src = "$env:GITHUB_WORKSPACE\mql5\macd-6e-backtest.mq5"
-          if (-not (Test-Path $src)) { throw "EA source not found: $src" }
-          $log = "$env:GITHUB_WORKSPACE\compile-macd-6e-backtest.log"
-          & $me /compile:"$src" /log:"$log"
-          if ($LASTEXITCODE -ne 0) { throw "Compile failed (exit $LASTEXITCODE)" }
-          Get-Content $log -ErrorAction SilentlyContinue
-          Get-ChildItem "$env:GITHUB_WORKSPACE\mql5"
-
       - name: First terminal launch (create data folder, connect)
+        # MUST run BEFORE Compile EA: a fresh silent install does not populate
+        # the terminal data folder (Include\Trade\Trade.mqh etc.), and MetaEditor
+        # fails to resolve #include <Trade\Trade.mqh> without it. This is the
+        # same fix that made the compile workflow's run #3 succeed.
         shell: powershell
         run: |
           $term = "C:\Program Files\MetaTrader 5\terminal64.exe"
@@ -101,6 +93,20 @@ jobs:
           $dirs = Get-ChildItem "$env:APPDATA\MetaTrader 5\Terminal" -Directory -ErrorAction SilentlyContinue
           if (-not $dirs) { throw "No MT5 data folder created under APPDATA" }
           $dirs | ForEach-Object { Write-Output "Data folder: $($_.FullName)" }
+
+      - name: Compile EA
+        shell: powershell
+        run: |
+          $me = "C:\Program Files\MetaTrader 5\metaeditor64.exe"
+          $src = "$env:GITHUB_WORKSPACE\mql5\macd-6e-backtest.mq5"
+          if (-not (Test-Path $src)) { throw "EA source not found: $src" }
+          $log = "$env:GITHUB_WORKSPACE\compile-macd-6e-backtest.log"
+          & $me /compile:"$src" /log:"$log"
+          $code = $LASTEXITCODE
+          Write-Output "MetaEditor exit code: $code"
+          Get-Content $log -ErrorAction SilentlyContinue
+          Get-ChildItem "$env:GITHUB_WORKSPACE\mql5"
+          if ($code -ne 0) { throw "Compile failed (exit $code)" }
 
       - name: Deploy EA and write tester.ini
         shell: powershell
